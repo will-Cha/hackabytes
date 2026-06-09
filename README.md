@@ -19,11 +19,32 @@ Running the pipeline creates files in `pipeline_output/`:
 
 Generated outputs are not committed to Git because they can be recreated from the scripts and input data.
 
+## Workflow Diagram
+
+```mermaid
+flowchart TD
+    A["Incident CSV<br/>incidents.csv or sample_nearby_test.csv"] --> B["run_incident_pipeline.py"]
+    B --> C["Validate incident and copy input<br/>pipeline_output/incident_input.csv"]
+    C --> D["Find nearby places<br/>enrichment_file.py"]
+    D --> E["Nearby-place output<br/>pipeline_output/incident_nearby_places_structured.csv"]
+    E --> F["Prepare Gemini context<br/>prepare_gemini_context.py"]
+    F --> G["Context output<br/>pipeline_output/gemini_incident_context.md"]
+    G --> H["Generate emergency report<br/>generate_gemini_report.py"]
+    H --> I["Report output<br/>pipeline_output/incident_report.md"]
+    I --> J["Build dispatch recommendations<br/>dispatch_recommendations.py"]
+    J --> K["Determine required equipment<br/>manual override -> CSV hint -> Gemini report/context keywords -> Type A fallback"]
+    K --> L["Load station registry<br/>data/fire_stations.json"]
+    L --> M["Rank stations by haversine distance<br/>and check required equipment"]
+    M --> N["Full output<br/>pipeline_output/dispatch_recommendations.json"]
+    M --> O["Compact UI/API output<br/>pipeline_output/dispatch_recommendations_frontend.json"]
+```
+
 ## Repository Files
 
 | File | Description |
 | --- | --- |
 | `run_incident_pipeline.py` | Main entry point. Runs the full workflow from incident CSV to nearby-place context, Gemini report, and dispatch recommendation JSON. |
+| `api_server.py` | Local HTTP bridge for n8n/WhatsApp JSON. Accepts `POST /process-incident`, runs the pipeline, and returns compact dispatch JSON. |
 | `enrichment_file.py` | Finds nearby places around incident coordinates using OpenStreetMap Overpass and, optionally, Google Places. |
 | `prepare_gemini_context.py` | Builds the Markdown context file that summarizes the incident and nearby places for Gemini. |
 | `generate_gemini_report.py` | Sends the prepared context to Gemini and saves the emergency incident report as Markdown. |
@@ -77,15 +98,9 @@ GOOGLE_MAPS_API_KEY=put_your_google_maps_api_key_here
 GEMINI_API_KEY=put_your_gemini_api_key_here
 ```
 
-`GOOGLE_MAPS_API_KEY` is needed only when using `--places-source google` or `--places-source both`. `GEMINI_API_KEY` is needed only when running the pipeline without `--skip-llm`.
+`GOOGLE_MAPS_API_KEY` is needed only when using `--places-source google` or `--places-source both`. `GEMINI_API_KEY` is required for the full pipeline because Gemini generates the emergency incident report.
 
 ## Run The Pipeline
-
-Run with OpenStreetMap enrichment only and skip Gemini:
-
-```bash
-python3 run_incident_pipeline.py --input sample_nearby_test.csv --places-source osm --skip-llm
-```
 
 Run with OpenStreetMap, Google Places, and Gemini report generation:
 
@@ -96,14 +111,77 @@ python3 run_incident_pipeline.py --input sample_nearby_test.csv --places-source 
 Run a specific incident from a multi-row CSV:
 
 ```bash
-python3 run_incident_pipeline.py --input incidents.csv --incident-id INC201 --places-source osm --skip-llm
+python3 run_incident_pipeline.py --input incidents.csv --incident-id INC201 --places-source both
 ```
 
 Override required equipment manually:
 
 ```bash
-python3 run_incident_pipeline.py --input sample_nearby_test.csv --places-source osm --skip-llm --required-equipment "Type A,Type C"
+python3 run_incident_pipeline.py --input sample_nearby_test.csv --places-source both --required-equipment "Type A,Type C"
 ```
+
+## n8n / WhatsApp API Bridge
+
+Start the local API server:
+
+```bash
+python3 api_server.py --host 127.0.0.1 --port 8000
+```
+
+If n8n runs in Docker, expose the API on all local interfaces instead:
+
+```bash
+python3 api_server.py --host 0.0.0.0 --port 8000
+```
+
+Health check:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+Add an n8n **HTTP Request** node after the node that fetches or normalizes the WhatsApp JSON:
+
+| Setting | Value |
+| --- | --- |
+| Method | `POST` |
+| URL | `http://127.0.0.1:8000/process-incident` |
+| Send Body | On |
+| Body Content Type | `JSON` |
+| Body | `{{ $json }}` |
+
+If n8n runs in Docker, use this URL instead:
+
+```text
+http://host.docker.internal:8000/process-incident
+```
+
+The API accepts either normalized incident JSON or raw WhatsApp Cloud API-style JSON. Normalized JSON should look like:
+
+```json
+{
+  "incidentId": "WA_TEST_001",
+  "eventType": "FIRE",
+  "latitude": 33.8938,
+  "longitude": 35.5018,
+  "severity": 80,
+  "radius_m": 100,
+  "messageText": "Fire near the building",
+  "placesSource": "osm",
+  "skipLlm": true
+}
+```
+
+The API writes each run under `pipeline_output/n8n_runs/`, runs `run_incident_pipeline.py`, and returns the compact dispatch payload that n8n can post to the already-developed webhook.
+
+Useful request options:
+
+| Field | Description |
+| --- | --- |
+| `placesSource` | `osm`, `google`, or `both`. Defaults to `osm`. |
+| `skipLlm` | `true` skips Gemini for faster tests. Defaults to `false`. |
+| `requiredEquipment` | Optional manual override such as `"Type A,Type C"`. |
+| `pipelineTimeoutSeconds` | Optional timeout for the pipeline subprocess. Defaults to `420`. |
 
 ## Dispatch Equipment Types
 

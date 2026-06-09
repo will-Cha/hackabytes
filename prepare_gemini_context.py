@@ -83,19 +83,44 @@ def risk_score(row: pd.Series) -> int:
     return sum(1 for keyword in RISK_KEYWORDS if keyword in text)
 
 
+def json_safe_value(value: Any) -> Any:
+    if value is None:
+        return None
+
+    if isinstance(value, dict):
+        return {str(key): json_safe_value(item) for key, item in value.items()}
+
+    if isinstance(value, (list, tuple)):
+        return [json_safe_value(item) for item in value]
+
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    if hasattr(value, "item"):
+        try:
+            return json_safe_value(value.item())
+        except (TypeError, ValueError):
+            pass
+
+    return value
+
+
 def row_to_place(row: pd.Series) -> Dict[str, Any]:
     place = {
-        "name": row.get("place_name"),
-        "source": row.get("source"),
-        "distance_m": row.get("distance_to_fire_m"),
-        "type": row.get("place_type"),
-        "role": row.get("place_role"),
-        "address": row.get("address") if not pd.isna(row.get("address")) else None,
-        "lat": row.get("place_latitude"),
-        "lon": row.get("place_longitude"),
+        "name": json_safe_value(row.get("place_name")),
+        "source": json_safe_value(row.get("source")),
+        "distance_m": json_safe_value(row.get("distance_to_fire_m")),
+        "type": json_safe_value(row.get("place_type")),
+        "role": json_safe_value(row.get("place_role")),
+        "address": json_safe_value(row.get("address")),
+        "lat": json_safe_value(row.get("place_latitude")),
+        "lon": json_safe_value(row.get("place_longitude")),
     }
     if not pd.isna(row.get("google_place_id")):
-        place["google_place_id"] = row.get("google_place_id")
+        place["google_place_id"] = json_safe_value(row.get("google_place_id"))
     if not pd.isna(row.get("osm_type")) and not pd.isna(row.get("osm_id")):
         place["osm_ref"] = f"{row.get('osm_type')}/{row.get('osm_id')}"
     return place
@@ -126,33 +151,54 @@ def summarize_generic_rows(rows: pd.DataFrame) -> Dict[str, Any]:
     return summary
 
 
+def context_radius_m(incident: pd.Series, nearby_rows: pd.DataFrame) -> Any:
+    if "matched_within_radius_m" in nearby_rows.columns:
+        radii = pd.to_numeric(nearby_rows["matched_within_radius_m"], errors="coerce").dropna()
+        if not radii.empty:
+            return int(radii.max())
+
+    radius = json_safe_value(incident.get("radius_m"))
+    if radius is None:
+        return None
+
+    try:
+        return int(float(radius))
+    except (TypeError, ValueError):
+        return radius
+
+
 def build_markdown(
     incident: pd.Series,
     nearby_rows: pd.DataFrame,
     max_places: int,
 ) -> str:
-    generic_rows = nearby_rows[nearby_rows.apply(is_generic_unnamed, axis=1)]
-    useful_rows = nearby_rows[~nearby_rows.apply(is_generic_unnamed, axis=1)].copy()
-    useful_rows["risk_score"] = useful_rows.apply(risk_score, axis=1)
-    useful_rows = useful_rows.sort_values(
-        by=["risk_score", "distance_to_fire_m"],
-        ascending=[False, True],
-    )
+    if nearby_rows.empty:
+        generic_rows = nearby_rows.copy()
+        closest_places = nearby_rows.copy()
+        risk_places = nearby_rows.copy()
+    else:
+        generic_mask = nearby_rows.apply(is_generic_unnamed, axis=1).astype(bool)
+        generic_rows = nearby_rows[generic_mask]
+        useful_rows = nearby_rows[~generic_mask].copy()
+        useful_rows["risk_score"] = useful_rows.apply(risk_score, axis=1)
+        useful_rows = useful_rows.sort_values(
+            by=["risk_score", "distance_to_fire_m"],
+            ascending=[False, True],
+        )
 
-    closest_places = useful_rows.sort_values("distance_to_fire_m").head(max_places)
-    risk_places = useful_rows[useful_rows["risk_score"] > 0].head(max_places)
+        closest_places = useful_rows.sort_values("distance_to_fire_m").head(max_places)
+        risk_places = useful_rows[useful_rows["risk_score"] > 0].head(max_places)
 
     context = {
         "incident": {
-            "id": incident.get("incidentId"),
-            "reported_event_type": incident.get("eventType") if not pd.isna(incident.get("eventType")) else None,
-            "latitude": incident.get("latitude"),
-            "longitude": incident.get("longitude"),
-            "reported_severity": incident.get("severity") if not pd.isna(incident.get("severity")) else None,
+            "id": json_safe_value(incident.get("incidentId")),
+            "reported_event_type": json_safe_value(incident.get("eventType")),
+            "latitude": json_safe_value(incident.get("latitude")),
+            "longitude": json_safe_value(incident.get("longitude")),
+            "reported_severity": json_safe_value(incident.get("severity")),
+            "caller_observations": json_safe_value(incident.get("messageText")),
         },
-        "nearby_context_radius_m": int(
-            pd.to_numeric(nearby_rows["matched_within_radius_m"], errors="coerce").dropna().max()
-        ),
+        "nearby_context_radius_m": context_radius_m(incident, nearby_rows),
         "generic_unnamed_osm_summary": summarize_generic_rows(generic_rows),
         "closest_recognizable_places": [row_to_place(row) for _, row in closest_places.iterrows()],
         "risk_relevant_places": [row_to_place(row) for _, row in risk_places.iterrows()],
@@ -207,8 +253,6 @@ def main() -> None:
 
     nearby = pd.read_csv(args.nearby_csv)
     incident_nearby = nearby[nearby["incident_id"].astype(str) == incident_id].copy()
-    if incident_nearby.empty:
-        raise ValueError(f"No nearby-place rows found for incident {incident_id}")
 
     incident_nearby["distance_to_fire_m"] = pd.to_numeric(
         incident_nearby["distance_to_fire_m"],

@@ -69,8 +69,6 @@ def prepare_context_file(
     incident = load_incident_row(input_csv, incident_id)
     nearby = pd.read_csv(nearby_csv)
     incident_nearby = nearby[nearby["incident_id"].astype(str) == incident_id].copy()
-    if incident_nearby.empty:
-        raise ValueError(f"No nearby-place rows found for incident {incident_id}")
 
     incident_nearby["distance_to_fire_m"] = pd.to_numeric(
         incident_nearby["distance_to_fire_m"],

@@ -357,10 +357,15 @@ def determine_required_equipment(
     if explicit:
         return explicit, "llm_report_explicit_type_mentions"
 
+    if report_text:
+        inferred = heuristic_equipment_from_text(report_text)
+        if inferred:
+            return inferred, "heuristic_from_llm_report"
+
     incident_text = " ".join(str(value or "") for value in incident.values())
-    inferred = heuristic_equipment_from_text(" ".join([report_text, context_text, incident_text]))
+    inferred = heuristic_equipment_from_text(" ".join([context_text, incident_text]))
     if inferred:
-        return inferred, "heuristic_from_llm_report_and_context"
+        return inferred, "heuristic_from_context_and_incident"
 
     if str(incident.get("eventType") or "").strip().upper() == "FIRE":
         return ["Type A"], "fallback_fire_default"
@@ -486,6 +491,7 @@ def build_dispatch_recommendations(
             "locationName": incident_summary["locationName"],
             "description": incident_summary["description"],
         },
+        "report": report_text,
         "requiredEquipment": required_equipment,
         "requiredEquipmentSource": equipment_source,
         "equipmentDefinitions": EQUIPMENT_DEFINITIONS,
@@ -505,6 +511,73 @@ def build_dispatch_recommendations(
     }
 
 
+def unit_equipment(
+    station: Optional[Dict[str, Any]],
+    preferred_equipment: Sequence[str],
+    limit: int,
+) -> List[str]:
+    if station is None:
+        return []
+
+    station_equipment = ordered_unique_equipment(station.get("equipment") or [])
+    station_equipment_set = set(station_equipment)
+    selected = [
+        equipment
+        for equipment in preferred_equipment
+        if equipment in station_equipment_set
+    ]
+    selected.extend(equipment for equipment in station_equipment if equipment not in selected)
+    return selected[:limit]
+
+
+def compact_truck_assignments(
+    recommendations: Dict[str, Optional[Dict[str, Any]]],
+    required_equipment: Sequence[str],
+) -> List[Dict[str, Any]]:
+    primary_station = (
+        recommendations["closestWithRequiredEquipment"]
+        or recommendations["closestWithoutRequiredEquipment"]
+        or recommendations["additionalWithRequiredEquipment"]
+    )
+    additional_station = recommendations["additionalWithRequiredEquipment"]
+    trucks: List[Dict[str, Any]] = []
+
+    if primary_station:
+        trucks.append(
+            {
+                "stationId": primary_station.get("stationId"),
+                "unitLabel": "Unit 1",
+                "mission": "Primary fire suppression",
+                "equipment": unit_equipment(primary_station, required_equipment, 3),
+            }
+        )
+        support_preferred = required_equipment[2:] if len(required_equipment) > 2 else required_equipment
+        trucks.append(
+            {
+                "stationId": primary_station.get("stationId"),
+                "unitLabel": "Unit 2",
+                "mission": "Search and rescue support",
+                "equipment": unit_equipment(primary_station, support_preferred, 2),
+            }
+        )
+
+    if additional_station:
+        trucks.append(
+            {
+                "stationId": additional_station.get("stationId"),
+                "unitLabel": f"Unit {len(trucks) + 1}",
+                "mission": "Water supply and perimeter control",
+                "equipment": unit_equipment(
+                    additional_station,
+                    ["Type A", "Type D", "Type B", "Type C", "Type K"],
+                    2,
+                ),
+            }
+        )
+
+    return trucks
+
+
 def compact_frontend_payload(full_payload: Dict[str, Any]) -> Dict[str, Any]:
     recommendations = full_payload["recommendations"]
     cards = [
@@ -518,6 +591,10 @@ def compact_frontend_payload(full_payload: Dict[str, Any]) -> Dict[str, Any]:
         "incident": full_payload["incident"],
         "requiredEquipment": full_payload["requiredEquipment"],
         "requiredEquipmentSource": full_payload["requiredEquipmentSource"],
+        "trucks": compact_truck_assignments(
+            recommendations,
+            full_payload["requiredEquipment"],
+        ),
         "stationOptions": [
             {
                 "role": role,
@@ -535,6 +612,7 @@ def compact_frontend_payload(full_payload: Dict[str, Any]) -> Dict[str, Any]:
             for role, station in cards
             if station is not None
         ],
+        "markdownReport": full_payload.get("report", ""),
     }
 
 
