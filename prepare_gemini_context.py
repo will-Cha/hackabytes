@@ -50,6 +50,23 @@ GENERIC_UNNAMED_TYPES = {
     "other",
 }
 
+LAT_COLS = ("latitude", "lat", "report_latitude", "seed_lat")
+LON_COLS = ("longitude", "lon", "lng", "report_longitude", "seed_lon")
+
+
+def get_incident_coords(incident: pd.Series):
+    """Extract lat/lon from an incident row, tolerating alternate column names."""
+    lat = lon = None
+    for col in LAT_COLS:
+        if col in incident.index and pd.notna(incident.get(col)):
+            lat = float(incident[col])
+            break
+    for col in LON_COLS:
+        if col in incident.index and pd.notna(incident.get(col)):
+            lon = float(incident[col])
+            break
+    return lat, lon
+
 
 def load_incident_row(incidents_csv: str, incident_id: Optional[str]) -> pd.Series:
     incidents = pd.read_csv(incidents_csv)
@@ -171,6 +188,7 @@ def build_markdown(
     incident: pd.Series,
     nearby_rows: pd.DataFrame,
     max_places: int,
+    weather: Optional[Dict[str, Any]] = None,
 ) -> str:
     if nearby_rows.empty:
         generic_rows = nearby_rows.copy()
@@ -199,6 +217,7 @@ def build_markdown(
             "caller_observations": json_safe_value(incident.get("messageText")),
         },
         "nearby_context_radius_m": context_radius_m(incident, nearby_rows),
+        "weather_conditions": weather,
         "generic_unnamed_osm_summary": summarize_generic_rows(generic_rows),
         "closest_recognizable_places": [row_to_place(row) for _, row in closest_places.iterrows()],
         "risk_relevant_places": [row_to_place(row) for _, row in risk_places.iterrows()],
@@ -207,6 +226,7 @@ def build_markdown(
             "incident_type": "residential_fire | commercial_fire | industrial_fire | fuel_fire | electrical_fire | vehicle_fire | explosion | earthquake | unknown",
             "what_is_likely_burning": "short explanation based on incident and nearby context",
             "potential_escalation": "short escalation assessment",
+            "wind_driven_spread": "expected spread direction and speed given wind conditions, and which nearby places lie in that path",
             "nearby_risks": ["list of specific nearby places or categories that matter"],
             "recommended_response": {
                 "fire_units": "integer",
@@ -227,6 +247,8 @@ def build_markdown(
         "# Gemini Incident Context\n\n"
         "Use this incident context to assess severity, likely incident type, "
         "what may be burning or affected, escalation risk, and recommended response. "
+        "Weather conditions are provided when available: wind speed and the "
+        "fire_spread_direction field indicate where the fire is most likely to travel. "
         "Treat the nearby-place data as evidence, not certainty.\n\n"
         "```json\n"
         f"{json.dumps(context, ensure_ascii=False, indent=2)}\n"
@@ -243,6 +265,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--incidents-csv", default=DEFAULT_INCIDENTS_CSV)
     parser.add_argument("--output", default=DEFAULT_OUTPUT_MD)
     parser.add_argument("--max-places", type=int, default=40)
+    parser.add_argument(
+        "--skip-weather",
+        action="store_true",
+        help="Do not fetch live weather conditions.",
+    )
     return parser.parse_args()
 
 
@@ -260,9 +287,17 @@ def main() -> None:
     )
     incident_nearby = incident_nearby.sort_values("distance_to_fire_m")
 
+    weather = None
+    if not args.skip_weather:
+        from weather_enrichment import get_weather
+
+        lat, lon = get_incident_coords(incident)
+        if lat is not None and lon is not None:
+            weather = get_weather(lat, lon)
+
     output = Path(args.output)
     output.write_text(
-        build_markdown(incident, incident_nearby, args.max_places),
+        build_markdown(incident, incident_nearby, args.max_places, weather),
         encoding="utf-8",
     )
     print(f"Saved Gemini context for {incident_id} to {output}")

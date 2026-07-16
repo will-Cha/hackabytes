@@ -24,7 +24,8 @@ from generate_gemini_report import (
     GEMINI_API_KEY_ENV,
     call_gemini_with_fallbacks,
 )
-from prepare_gemini_context import build_markdown, load_incident_row
+from prepare_gemini_context import build_markdown, get_incident_coords, load_incident_row
+from weather_enrichment import get_weather
 
 
 DEFAULT_OUTPUT_DIR = "pipeline_output"
@@ -65,6 +66,7 @@ def prepare_context_file(
     incident_id: str,
     output_md: Path,
     max_places: int,
+    weather: Optional[dict] = None,
 ) -> None:
     incident = load_incident_row(input_csv, incident_id)
     nearby = pd.read_csv(nearby_csv)
@@ -76,7 +78,7 @@ def prepare_context_file(
     )
     incident_nearby = incident_nearby.sort_values("distance_to_fire_m")
     output_md.write_text(
-        build_markdown(incident, incident_nearby, max_places),
+        build_markdown(incident, incident_nearby, max_places, weather),
         encoding="utf-8",
     )
 
@@ -85,7 +87,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run the full incident workflow: input CSV -> OSM/Google nearby places "
-            "-> Gemini context -> Markdown emergency report."
+            "-> live weather -> Gemini context -> Markdown emergency report."
         )
     )
     parser.add_argument("--input", required=True, help="User incident CSV path")
@@ -103,6 +105,11 @@ def parse_args() -> argparse.Namespace:
         help="Nearby data source. Default combines OSM and Google Places.",
     )
     parser.add_argument("--max-places", type=int, default=40)
+    parser.add_argument(
+        "--skip-weather",
+        action="store_true",
+        help="Do not fetch live weather conditions for the incident location.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
         "--fallback-model",
@@ -178,7 +185,7 @@ def main() -> None:
     if args.places_source in ("google", "both"):
         ensure_secret(GOOGLE_MAPS_API_KEY_ENV, "put_your_google_maps_api_key_here")
 
-    print("Step 1/5: generating OSM/Google nearby-place CSV")
+    print("Step 1/6: generating OSM/Google nearby-place CSV")
     enrich_dataset_with_nearby_objects(
         input_csv=str(run_input_csv),
         output_csv=str(nearby_csv),
@@ -193,20 +200,39 @@ def main() -> None:
         places_source=args.places_source,
     )
 
-    print("Step 2/5: preparing Gemini context Markdown")
+    weather = None
+    if args.skip_weather:
+        print("Step 2/6: skipped weather fetch")
+    else:
+        print("Step 2/6: fetching live weather at incident location")
+        incident_row = load_incident_row(str(run_input_csv), incident_id)
+        lat, lon = get_incident_coords(incident_row)
+        if lat is None or lon is None:
+            print("  Warning: could not read incident coordinates, skipping weather")
+        else:
+            weather = get_weather(lat, lon)
+            if weather:
+                print(
+                    f"  {weather['temperature_c']}C, humidity {weather['humidity_pct']}%, "
+                    f"wind {weather['wind_speed_ms']} m/s -> fire likely spreads "
+                    f"{weather['fire_spread_direction']}"
+                )
+
+    print("Step 3/6: preparing Gemini context Markdown")
     prepare_context_file(
         input_csv=str(run_input_csv),
         nearby_csv=str(nearby_csv),
         incident_id=incident_id,
         output_md=context_md,
         max_places=args.max_places,
+        weather=weather,
     )
     print(f"Saved Gemini context to {context_md}")
 
     if args.skip_llm:
-        print("Step 3/5: skipped Gemini call")
-        print("Step 4/5: skipped Markdown report")
-        print("Step 5/5: writing dispatch recommendation JSON")
+        print("Step 4/6: skipped Gemini call")
+        print("Step 5/6: skipped Markdown report")
+        print("Step 6/6: writing dispatch recommendation JSON")
         incident = load_incident_row(str(run_input_csv), incident_id)
         incident_dict = incident.to_dict()
         if args.required_equipment:
@@ -223,7 +249,7 @@ def main() -> None:
         print(f"Saved compact front-end dispatch JSON to {dispatch_compact_output}")
         return
 
-    print("Step 3/5: calling Gemini")
+    print("Step 4/6: calling Gemini")
     gemini_key = ensure_secret(GEMINI_API_KEY_ENV, "put_your_gemini_api_key_here")
     context = context_md.read_text(encoding="utf-8")
     models: List[str] = [args.model] + [
@@ -238,9 +264,9 @@ def main() -> None:
         max_retries=args.max_retries,
     )
 
-    print("Step 4/5: writing report")
+    print("Step 5/6: writing report")
     report_md.write_text(report + "\n", encoding="utf-8")
-    print("Step 5/5: writing dispatch recommendation JSON")
+    print("Step 6/6: writing dispatch recommendation JSON")
     incident = load_incident_row(str(run_input_csv), incident_id)
     incident_dict = incident.to_dict()
     if args.required_equipment:
